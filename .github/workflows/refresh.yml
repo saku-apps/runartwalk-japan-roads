@@ -1,0 +1,52 @@
+name: Refresh Japan walking roads
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish if the previous generation is old enough
+        type: boolean
+        default: false
+  schedule:
+    - cron: '37 4 */4 * *'
+permissions:
+  contents: read
+concurrency:
+  group: japan-roads
+  cancel-in-progress: false
+jobs:
+  roads:
+    if: github.repository == 'saku-apps/runartwalk-japan-roads' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check current generation
+        id: check
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.publish }}" == "true" ]]; then
+            node publish.mjs check
+          else
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download Geofabrik Japan and verify transfer
+        if: steps.check.outputs.build == 'yes'
+        run: |
+          base=https://download.geofabrik.de/asia/japan-latest.osm.pbf
+          curl -fsSL --proto '=https' --retry 3 -o sum "$base.md5"
+          curl -fsSL --proto '=https' --retry 3 --max-time 1200 -o japan.pbf "$base"
+          echo "$(cut -c1-32 sum)  japan.pbf" | md5sum -c -
+      - name: Extract and validate walking roads
+        if: steps.check.outputs.build == 'yes'
+        run: |
+          g++ -std=c++17 -O3 roads.cpp -lz -pthread -o extract
+          mkdir raw
+          ./extract "$PWD/japan.pbf" raw
+          python3 pack.py
+          node publish.mjs validate
+      - name: Publish signed snapshot
+        if: steps.check.outputs.build == 'yes' && (github.event_name == 'schedule' || inputs.publish)
+        env:
+          ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
+        run: node publish.mjs publish
