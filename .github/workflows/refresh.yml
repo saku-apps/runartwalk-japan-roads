@@ -107,7 +107,8 @@ jobs:
             const audit={
               checkedUTC:new Date().toISOString().slice(0,10),
               update:RESULT==='success'?'ok':'error',
-              delivery:ok?{snapshot,tiles:Number(tiles),sha256,verifiedSamples:6}:null
+              delivery:ok?{snapshot,tiles:Number(tiles),sha256,verifiedSamples:6,
+                expiresUTC:new Date(Date.parse(snapshot+'T00:00:00Z')+30*86400000).toISOString()}:null
             };
             const content=Buffer.from(JSON.stringify(audit,null,2)+'\n').toString('base64');
             const r=await api('GET');
