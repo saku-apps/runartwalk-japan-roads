@@ -44,5 +44,75 @@ function validate() {
   return {manifest,index,parts,start,revision:digest(manifest)};
 }
 
-assert.equal(process.argv[2],'validate');
-validate();
+const now=()=>Math.floor(Date.now()/1000);
+const endpoint=path=>base+path;
+async function current(){
+  const r=await fetch(endpoint('/auto/manifest'),{redirect:'error',signal:AbortSignal.timeout(20000)});
+  if(r.status===404) return null;
+  assert.equal(r.status,200);
+  const body=Buffer.from(await r.arrayBuffer());
+  assert(verify(null,body,publicKey,Buffer.from(r.headers.get('x-manifest-signature')||'','base64')));
+  return {start:Date.parse(JSON.parse(body).snapshot+'T00:00:00Z')/1000,revision:digest(body)};
+}
+async function batch(items,fn) {
+  const queue=items.slice();
+  await Promise.all(Array.from({length:3},async()=>{while(queue.length)await fn(queue.shift());}));
+}
+async function publish({manifest,index,parts,start,revision}) {
+  const key=createPrivateKey({key:Buffer.from(process.env.ROAD_SIGNING_KEY,'base64'),format:'der',type:'pkcs8'});
+  const signature=b=>sign(null,b,key).toString('base64');
+  const signed=signature(manifest);
+  assert(verify(null,manifest,publicKey,Buffer.from(signed,'base64')));
+  const active=await current();
+  if(active?.revision===revision) return;
+  if(active) assert(start-active.start>=15*day,'Too soon for another generation');
+  async function transfer(name,method){
+    const path='/sync/'+revision+'/'+name;
+    const hash=name==='current'?revision:name==='index'?digest(index):parts[name];
+    const body=method==='HEAD'?undefined:name==='current'?manifest:name==='index'?index:read('packed/parts/'+name);
+    for(let n=0;n<3;n++){
+      const ts=now();
+      const proof=signature(Buffer.from([method,path,ts,start,hash].join('\n')));
+      let status=0;
+      try {
+        const r=await fetch(endpoint(path),{method,body,redirect:'error',signal:AbortSignal.timeout(45000),headers:{
+          'X-Proof':proof,'X-Time':String(ts),'X-Snapshot':String(start),'X-Digest':hash,
+          'X-Manifest-Signature':signed,'Content-Type':'application/octet-stream'}});
+        status=r.status;
+        await r.body?.cancel();
+        if(status===204 || (method==='PUT' && status===201))return;
+      } catch {}
+      if([400,401,403,409,413].includes(status) || n===2)throw Error(method+' '+name+' status '+status);
+      await pause(8000*(n+1));
+    }
+  }
+  const names=[...parts.keys(),'index'];
+  await transfer('index','PUT');
+  await batch([...parts.keys()],n=>transfer(n,'PUT'));
+  console.log('Staged',names.length,'objects. Waiting for KV propagation.');
+  await pause(75000);
+  await batch(names,n=>transfer(n,'HEAD'));
+  console.log('Verified every packed object and index.');
+  const catalog=JSON.parse(manifest);
+  const picks=Object.keys(catalog.tiles);
+  const samples=[picks[0],picks.at(-1),'3560-13970','4300-14130','2620-12760','3460-13550'];
+  for(const id of samples) {
+    const r=await fetch(endpoint('/auto/'+revision+'/'+id),{redirect:'error',signal:AbortSignal.timeout(20000)});
+    assert.equal(r.status,200);
+    assert.equal(digest(Buffer.from(await r.arrayBuffer())),catalog.tiles[id]);
+  }
+  await transfer('current','PUT');
+  await pause(75000);
+  assert.equal((await current())?.revision,revision);
+  console.log('Published',revision);
+}
+const mode=process.argv[2];
+if(mode==='check'){
+  const old=await current();
+  const due=!old || now()-old.start>=17*day;
+  console.log('Current',old,'refresh',due);
+  appendFileSync(process.env.GITHUB_OUTPUT,'build='+(due?'yes':'no')+'\n');
+} else if(mode==='validate')validate();
+else if(mode==='publish')await publish(validate());
+else throw Error('Expected check, validate or publish');
+
