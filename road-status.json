@@ -5,6 +5,7 @@
     "snapshot": "2026-12-26",
     "tiles": 4761,
     "sha256": "eb1d84d043950e9bb007972d8140f279438c472aa42ee54d2f7cb7ed59cdc850",
-    "verifiedSamples": 6
+    "verifiedSamples": 6,
+    "expiresUTC": "2027-01-25T00:00:00.000Z"
   }
 }
