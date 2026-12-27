@@ -46,13 +46,42 @@ function validate() {
 
 const now=()=>Math.floor(Date.now()/1000);
 const endpoint=path=>base+path;
+function inspect(body) {
+  const {snapshot,version,tiles}=JSON.parse(body);
+  const start=Date.parse(snapshot+'T00:00:00Z')/1000;
+  assert(version===4 && Number.isSafeInteger(start) && start<=now());
+  assert(new Date(start*1000).toISOString().slice(0,10)===snapshot);
+  const count=Object.keys(tiles).length;
+  assert(count>=4500 && count<=6000 && body.length<=520000);
+  return {start,snapshot,count,tiles};
+}
+const probes=['3560-13970','4300-14130','2620-12760','3460-13550'];
+async function audit() {
+  const active=await current();
+  assert(active && !active.bootstrap,'Signed production catalog unavailable');
+  const {start,snapshot,count,tiles}=inspect(active.body);
+  assert(now()-start<30*day,'Expired catalog');
+  const ids=Object.keys(tiles);
+  const samples=new Set([ids[0],ids.at(-1),...probes]);
+  assert.equal(samples.size,6);
+  for (const id of samples) {
+    assert(/^\d{4}-\d{5}$/.test(id));
+    const r=await fetch(endpoint('/auto/'+active.revision+'/'+id),{redirect:'error',signal:AbortSignal.timeout(20000)});
+    assert.equal(r.status,200);
+    const b=Buffer.from(await r.arrayBuffer());
+    assert(b.length<=4194304 && digest(b)===tiles[id],'Tile integrity check failed');
+  }
+  const receipt=[snapshot,count,active.revision].join('/');
+  console.log('Verified production catalog and 6 tiles:',receipt);
+  appendFileSync(process.env.GITHUB_OUTPUT,'receipt='+receipt+'\n');
+}
 async function current(){
   const r=await fetch(endpoint('/auto/manifest'),{redirect:'error',signal:AbortSignal.timeout(20000)});
   if(r.status===404) return null;
   assert.equal(r.status,200);
   const body=Buffer.from(await r.arrayBuffer());
   assert(verify(null,body,publicKey,Buffer.from(r.headers.get('x-manifest-signature')||'','base64')));
-  return {start:Date.parse(JSON.parse(body).snapshot+'T00:00:00Z')/1000,revision:digest(body),
+  return {start:inspect(body).start,revision:digest(body),
     bootstrap:r.headers.get('x-road-source')==='bootstrap',body};
 }
 async function batch(items,fn) {
@@ -107,7 +136,7 @@ async function publish({manifest,index,parts,start,revision},probe=false) {
   console.log('Verified every packed object and index.');
   const catalog=JSON.parse(manifest);
   const picks=Object.keys(catalog.tiles);
-  const samples=probe?picks:[picks[0],picks.at(-1),'3560-13970','4300-14130','2620-12760','3460-13550'];
+  const samples=probe?picks:[picks[0],picks.at(-1),...probes];
   for(const id of samples) {
     const r=await fetch(endpoint('/auto/'+revision+'/'+id),{redirect:'error',signal:AbortSignal.timeout(20000)});
     assert.equal(r.status,200);
@@ -122,7 +151,8 @@ async function publish({manifest,index,parts,start,revision},probe=false) {
   console.log('Published',revision);
 }
 const mode=process.argv[2];
-if(mode==='check'){
+if(mode==='audit')await audit();
+else if(mode==='check'){
   const old=await current();
   const due=!old || now()-old.start>=17*day;
   console.log('Current',old?.revision,'refresh',due);
@@ -173,4 +203,4 @@ else if(mode==='probe'){
   const manifest=Buffer.from(JSON.stringify({version:0,probe:true,layout:digest(b),tiles:selected}));
   await publish({manifest,index,parts:[digest(b)],start:Math.floor(now()/day)*day,revision:digest(manifest)},true);
 }
-else throw Error('Expected check, validate, publish or probe');
+else throw Error('Expected audit, check, validate, publish or probe');
