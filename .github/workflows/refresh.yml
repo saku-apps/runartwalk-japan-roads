@@ -2,6 +2,10 @@ name: Refresh Japan walking roads
 on:
   workflow_dispatch:
     inputs:
+      initialize:
+        description: Initialize only the verified original catalog if still in bootstrap mode
+        type: boolean
+        default: false
       publish:
         description: Publish if the previous generation is old enough
         type: boolean
@@ -22,6 +26,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Use the existing verified initial road data without copying it
+        if: github.event_name == 'workflow_dispatch' && inputs.initialize && inputs.publish
+        env:
+          ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
+        run: node publish.mjs initialize
       - name: Check current generation
         id: check
         run: |
