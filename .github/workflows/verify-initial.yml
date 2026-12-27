@@ -1,0 +1,26 @@
+name: Verify the original Japan snapshot
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'saku-apps/runartwalk-japan-roads' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve the immutable manifest
+        run: curl -fsSL --proto '=https' --max-time 60 --retry 2 https://runartwalk-japan-roads.pages.dev/manifest -o manifest
+      - name: Verify the exact approved revision and output its public signature
+        env:
+          ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
+        run: |
+          node <<'JS'
+          const {createPrivateKey,createHash,sign}=require('node:crypto');
+          const fs=require('node:fs');
+          const b=fs.readFileSync('manifest');
+          const id=createHash('sha256').update(b).digest('hex');
+          if(id!=='eb1d84d043950e9bb007972d8140f279438c472aa42ee54d2f7cb7ed59cdc850') process.exit(1);
+          const key=createPrivateKey({key:Buffer.from(process.env.ROAD_SIGNING_KEY,'base64'),type:'pkcs8',format:'der'});
+          const signature=sign(null,b,key).toString('base64');
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Public signature for '+id+'\n\n'+signature+'\n');
+          JS
