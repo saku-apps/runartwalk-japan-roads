@@ -52,7 +52,8 @@ async function current(){
   assert.equal(r.status,200);
   const body=Buffer.from(await r.arrayBuffer());
   assert(verify(null,body,publicKey,Buffer.from(r.headers.get('x-manifest-signature')||'','base64')));
-  return {start:Date.parse(JSON.parse(body).snapshot+'T00:00:00Z')/1000,revision:digest(body)};
+  return {start:Date.parse(JSON.parse(body).snapshot+'T00:00:00Z')/1000,revision:digest(body),
+    bootstrap:r.headers.get('x-road-source')==='bootstrap',body};
 }
 async function batch(items,fn) {
   const queue=items.slice();
@@ -65,8 +66,18 @@ async function publish({manifest,index,parts,start,revision},probe=false) {
   assert(verify(null,manifest,publicKey,Buffer.from(signed,'base64')));
   assert(probe || JSON.parse(manifest).version===4);
   const active=await current();
-  if(active?.revision===revision) return;
-  if(active && !probe) assert(start-active.start>=15*day,'Too soon for another generation');
+  const initial=active?.bootstrap && active.revision===revision && parts.length===0 && !probe;
+  if(active && !probe && !initial){
+    if(active.revision===revision) return;
+    if(active.start===start) {
+      const actual=JSON.parse(active.body).tiles, incoming=JSON.parse(manifest).tiles;
+      assert(Object.keys(actual).length===Object.keys(incoming).length &&
+        Object.keys(actual).every(id=>actual[id]===incoming[id]),'Conflicting data for the same snapshot');
+      console.log('Identical uncompressed tiles already published; retaining existing layout.');
+      return;
+    }
+    assert(start-active.start>=15*day,'Too soon for another generation');
+  }
   async function transfer(name,method){
     const path='/sync/'+revision+'/'+name;
     const hash=name==='current'?revision:name==='index'?digest(index):parts[name];
@@ -105,17 +116,33 @@ async function publish({manifest,index,parts,start,revision},probe=false) {
   if(probe) { console.log('Verified staging and public decoding. Current generation unchanged.'); return; }
   await transfer('current','PUT');
   await pause(75000);
-  assert.equal((await current())?.revision,revision);
+  const after=await current();
+  assert.equal(after?.revision,revision);
+  assert(!after.bootstrap,'Publication not yet visible');
   console.log('Published',revision);
 }
 const mode=process.argv[2];
 if(mode==='check'){
   const old=await current();
   const due=!old || now()-old.start>=17*day;
-  console.log('Current',old,'refresh',due);
+  console.log('Current',old?.revision,'refresh',due);
   appendFileSync(process.env.GITHUB_OUTPUT,'build='+(due?'yes':'no')+'\n');
 } else if(mode==='validate')validate();
 else if(mode==='publish')await publish(validate());
+else if(mode==='initialize'){
+  // Point the rolling catalog to the exact existing release, without duplicating 317 MB.
+  const active=await current();
+  if(active?.bootstrap) {
+    assert.equal(active.revision,'eb1d84d043950e9bb007972d8140f279438c472aa42ee54d2f7cb7ed59cdc850');
+    const index=read('initial-index.json');
+    assert.equal(digest(index),'cf3ec12591d1d41e5335f7143c35a04aa638bd26d93d25eb088949e062391d93');
+    assert.deepEqual(Object.keys(JSON.parse(index)).sort(),Object.keys(JSON.parse(active.body).tiles).sort());
+    await publish({manifest:active.body,index,parts:[],start:active.start,revision:active.revision});
+  } else {
+    assert(active && !active.bootstrap);
+    console.log('Signed rolling catalog already active');
+  }
+}
 else if(mode==='probe'){
   // Exercise real KV staging on two verified public tiles. Never activate the test revision.
   const {mkdirSync,writeFileSync}=await import('node:fs');
