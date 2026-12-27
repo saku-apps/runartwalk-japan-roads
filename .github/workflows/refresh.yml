@@ -2,10 +2,6 @@ name: Refresh Japan walking roads
 on:
   workflow_dispatch:
     inputs:
-      initialize:
-        description: Initialize only the verified original catalog if still in bootstrap mode
-        type: boolean
-        default: false
       publish:
         description: Publish if the previous generation is old enough
         type: boolean
@@ -19,18 +15,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   roads:
-    if: github.repository == 'saku-apps/runartwalk-japan-roads' && github.ref == 'refs/heads/main'
+    if: github.repository == 'saku-apps/runartwalk-japan-roads' && github.ref == 'refs/heads/main' && github.event.repository.private == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 68
+    outputs:
+      receipt: ${{ steps.audit.outputs.receipt }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Use the existing verified initial road data without copying it
-        if: github.event_name == 'workflow_dispatch' && inputs.initialize && inputs.publish
-        env:
-          ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
-        run: node publish.mjs initialize
       - name: Check current generation
         id: check
         run: |
@@ -39,21 +32,39 @@ jobs:
           else
             echo "build=yes" >> "$GITHUB_OUTPUT"
           fi
+      - name: Build the network-isolated parser and check its input guard
+        if: steps.check.outputs.build == 'yes' || github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir parser
+          g++ -std=c++17 -O3 -static roads.cpp -lz -pthread -o parser/extract
+          printf '%s\n' 'FROM scratch' 'COPY extract /extract' 'ENTRYPOINT ["/extract","/input.pbf","/raw"]' | docker build --network none -t road-parser -f - parser
+          cat > run-parser <<'SH'
+          set -eu
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 32 \
+            --user "$(id -u):$(id -g)" --mount "type=bind,src=$PWD/$1,dst=/input.pbf,readonly" \
+            --mount "type=bind,src=$PWD/$2,dst=/raw" road-parser
+          SH
+          mkdir trial
+          touch empty.pbf
+          status=0
+          bash run-parser empty.pbf trial > trial.log 2>&1 || status=$?
+          test "$status" = 2 && grep -qx 'failed metadata' trial.log || exit 1
       - name: Download Geofabrik Japan and verify transfer
         if: steps.check.outputs.build == 'yes'
         run: |
           base=https://download.geofabrik.de/asia/japan-latest.osm.pbf
-          curl -fsSL --proto '=https' --retry 3 --retry-all-errors --connect-timeout 20 --max-time 90 -o sum "$base.md5"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors --connect-timeout 20 --max-time 90 -o sum "$base.md5"
           echo "Downloading Japan PBF"
-          curl -fsSL --proto '=https' --retry 2 --retry-all-errors --connect-timeout 30 --max-time 1800 --speed-time 180 --speed-limit 65536 -o japan.pbf "$base"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --retry-all-errors --connect-timeout 30 --max-time 2400 --speed-time 180 --speed-limit 65536 -o japan.pbf "$base"
+          grep -Eq '^[0-9a-fA-F]{32}[[:space:]]' sum
           echo "$(cut -c1-32 sum)  japan.pbf" | md5sum -c -
       - name: Extract and validate walking roads
         if: steps.check.outputs.build == 'yes'
         run: |
-          g++ -std=c++17 -O3 roads.cpp -lz -pthread -o extract
           mkdir raw
-          ./extract "$PWD/japan.pbf" raw
-          python3 pack.py
+          bash run-parser japan.pbf raw > extraction.log 2>&1
+          test -z "$(find raw ! -type d ! -type f -print -quit)"
+          python3 -I pack.py
           node publish.mjs validate
       - name: Publish signed snapshot
         if: steps.check.outputs.build == 'yes' && (github.event_name == 'schedule' || inputs.publish)
@@ -61,4 +72,59 @@ jobs:
           ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
         run: |
           node publish.mjs publish
-          sha256sum packed/manifest >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify live signature and six road tiles
+        id: audit
+        if: "!cancelled() && (github.event_name == 'schedule' || inputs.publish)"
+        run: |
+          node publish.mjs audit || { sleep 30; node publish.mjs audit; }
+  record:
+    needs: roads
+    if: "!cancelled() && github.repository == 'saku-apps/runartwalk-japan-roads' && github.ref == 'refs/heads/main' && github.event.repository.private == false && (github.event_name == 'schedule' || inputs.publish)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Record public delivery status without checking out code or loading the signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT: ${{ needs.roads.outputs.receipt }}
+          RESULT: ${{ needs.roads.result }}
+        run: |
+          node <<'JS'
+          const assert=require('node:assert/strict');
+          const {GH_TOKEN,RECEIPT,RESULT}=process.env;
+          const endpoint='https://api.github.com/repos/saku-apps/runartwalk-japan-roads/contents/road-status.json';
+          const api=async(method,data)=>fetch(endpoint+(method==='GET'?'?ref=main':''),{
+            method,redirect:'error',signal:AbortSignal.timeout(30000),
+            headers:{Authorization:'Bearer '+GH_TOKEN,'User-Agent':'Japan-road-audit',
+              'Content-Type':'application/json',Accept:'application/vnd.github+json'},
+            body:data && JSON.stringify(data)
+          });
+          (async()=>{
+            const ok=/^\d{4}-\d\d-\d\d\/\d{4}\/[0-9a-f]{64}$/.test(RECEIPT);
+            const [snapshot,tiles,sha256]=ok?RECEIPT.split('/'):[];
+            const audit={
+              checkedUTC:new Date().toISOString().slice(0,10),
+              update:RESULT==='success'?'ok':'error',
+              delivery:ok?{snapshot,tiles:Number(tiles),sha256,verifiedSamples:6}:null
+            };
+            const content=Buffer.from(JSON.stringify(audit,null,2)+'\n').toString('base64');
+            const r=await api('GET');
+            assert(r.status===200 || r.status===404,'Cannot read status: '+r.status);
+            const old=r.ok?await r.json():null;
+            if(old){
+              assert(old.type==='file' && old.path==='road-status.json' && old.size<4096);
+              if(old.content.replace(/\s/g,'')===content){
+                console.log('Same daily audit already recorded');
+                return;
+              }
+            }
+            const response=await api('PUT',{branch:'main',sha:old?.sha,content,
+              message:'Record Japan road delivery check for '+audit.checkedUTC});
+            assert(response.ok,'Status write failed: '+response.status);
+            const saved=await response.json();
+            assert.equal(saved.content.path,'road-status.json');
+            console.log('Recorded public status:',saved.commit.sha);
+          })().catch(e=>{ console.error(e.message); process.exitCode=1; });
+          JS
