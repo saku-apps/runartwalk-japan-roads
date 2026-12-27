@@ -6,7 +6,7 @@ jobs:
   verify:
     if: github.repository == 'saku-apps/runartwalk-japan-roads' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Retrieve the immutable manifest
         run: curl -fsSL --proto '=https' --max-time 60 --retry 2 https://runartwalk-japan-roads.pages.dev/manifest -o manifest
@@ -24,3 +24,10 @@ jobs:
           const signature=sign(null,b,key).toString('base64');
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Public signature for '+id+'\n\n'+signature+'\n');
           JS
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check signed transfer and readback without activating a generation
+        env:
+          ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
+        run: node publish.mjs probe
