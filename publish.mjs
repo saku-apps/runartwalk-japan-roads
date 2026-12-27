@@ -58,14 +58,15 @@ async function batch(items,fn) {
   const queue=items.slice();
   await Promise.all(Array.from({length:3},async()=>{while(queue.length)await fn(queue.shift());}));
 }
-async function publish({manifest,index,parts,start,revision}) {
+async function publish({manifest,index,parts,start,revision},probe=false) {
   const key=createPrivateKey({key:Buffer.from(process.env.ROAD_SIGNING_KEY,'base64'),format:'der',type:'pkcs8'});
   const signature=b=>sign(null,b,key).toString('base64');
   const signed=signature(manifest);
   assert(verify(null,manifest,publicKey,Buffer.from(signed,'base64')));
+  assert(probe || JSON.parse(manifest).version===4);
   const active=await current();
   if(active?.revision===revision) return;
-  if(active) assert(start-active.start>=15*day,'Too soon for another generation');
+  if(active && !probe) assert(start-active.start>=15*day,'Too soon for another generation');
   async function transfer(name,method){
     const path='/sync/'+revision+'/'+name;
     const hash=name==='current'?revision:name==='index'?digest(index):parts[name];
@@ -95,12 +96,13 @@ async function publish({manifest,index,parts,start,revision}) {
   console.log('Verified every packed object and index.');
   const catalog=JSON.parse(manifest);
   const picks=Object.keys(catalog.tiles);
-  const samples=[picks[0],picks.at(-1),'3560-13970','4300-14130','2620-12760','3460-13550'];
+  const samples=probe?picks:[picks[0],picks.at(-1),'3560-13970','4300-14130','2620-12760','3460-13550'];
   for(const id of samples) {
     const r=await fetch(endpoint('/auto/'+revision+'/'+id),{redirect:'error',signal:AbortSignal.timeout(20000)});
     assert.equal(r.status,200);
     assert.equal(digest(Buffer.from(await r.arrayBuffer())),catalog.tiles[id]);
   }
+  if(probe) { console.log('Verified staging and public decoding. Current generation unchanged.'); return; }
   await transfer('current','PUT');
   await pause(75000);
   assert.equal((await current())?.revision,revision);
@@ -114,5 +116,34 @@ if(mode==='check'){
   appendFileSync(process.env.GITHUB_OUTPUT,'build='+(due?'yes':'no')+'\n');
 } else if(mode==='validate')validate();
 else if(mode==='publish')await publish(validate());
-else throw Error('Expected check, validate or publish');
-
+else if(mode==='probe'){
+  // Exercise real KV staging on two verified public tiles. Never activate the test revision.
+  const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {gzipSync}=await import('node:zlib');
+  const old=await current();
+  assert(old);
+  const version=old.revision;
+  const r=await fetch(endpoint('/auto/manifest'),{redirect:'error'});
+  const original=Buffer.from(await r.arrayBuffer());
+  assert.equal(digest(original),version);
+  const {tiles}=JSON.parse(original), slices={}, selected={}, blocks=[];
+  let offset=0;
+  for(const id of ['3560-13970','4300-14130']){
+    const response=await fetch(endpoint('/auto/'+version+'/'+id),{redirect:'error'});
+    assert.equal(response.status,200);
+    const raw=Buffer.from(await response.arrayBuffer());
+    assert.equal(digest(raw),tiles[id]);
+    const gz=gzipSync(raw);
+    selected[id]=tiles[id];
+    slices[id]=[0,offset,gz.length];
+    blocks.push(gz);
+    offset+=gz.length;
+  }
+  const b=Buffer.concat(blocks), index=Buffer.from(JSON.stringify(slices));
+  assert(b.length<=1500000);
+  mkdirSync('packed/parts',{recursive:true});
+  writeFileSync('packed/parts/0',b,{flag:'wx'});
+  const manifest=Buffer.from(JSON.stringify({version:0,probe:true,layout:digest(b),tiles:selected}));
+  await publish({manifest,index,parts:[digest(b)],start:Math.floor(now()/day)*day,revision:digest(manifest)},true);
+}
+else throw Error('Expected check, validate, publish or probe');
