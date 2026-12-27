@@ -34,8 +34,9 @@ jobs:
         if: steps.check.outputs.build == 'yes'
         run: |
           base=https://download.geofabrik.de/asia/japan-latest.osm.pbf
-          curl -fsSL --proto '=https' --retry 3 -o sum "$base.md5"
-          curl -fsSL --proto '=https' --retry 3 --max-time 1200 -o japan.pbf "$base"
+          curl -fsSL --proto '=https' --retry 3 --retry-all-errors --connect-timeout 20 --max-time 90 -o sum "$base.md5"
+          echo "Downloading Japan PBF"
+          curl -fsSL --proto '=https' --retry 2 --retry-all-errors --connect-timeout 30 --max-time 1800 --speed-time 180 --speed-limit 65536 -o japan.pbf "$base"
           echo "$(cut -c1-32 sum)  japan.pbf" | md5sum -c -
       - name: Extract and validate walking roads
         if: steps.check.outputs.build == 'yes'
@@ -49,4 +50,6 @@ jobs:
         if: steps.check.outputs.build == 'yes' && (github.event_name == 'schedule' || inputs.publish)
         env:
           ROAD_SIGNING_KEY: ${{ secrets.ROAD_SIGNING_KEY }}
-        run: node publish.mjs publish
+        run: |
+          node publish.mjs publish
+          sha256sum packed/manifest >> "$GITHUB_STEP_SUMMARY"
